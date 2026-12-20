@@ -1,440 +1,211 @@
-# bowerbird: implementation plan
+# Plan: repurpose Beak into a red-team sample builder
 
-> Repo: `bowerbird` · Project: **bowerbird** · Builder: Claude Code · Runtime: pi coding agent (main model GLM-5.3)
+All decisions below were settled in the grill-me interview in this session. This plan implements
+them; it reopens nothing. Knowledge-base sources used: `ressources:general/eval-harnesses.md`
+and `red-teaming-tooling-garak-pyrit-promptfoo.md` (promptfoo = declarative YAML, plugins ×
+strategies, CI-friendly; "AISR W4–W6" maps garak → PyRIT → promptfoo, which matches M5), the
+PITAX v1.6.1 taxonomy notes in `dev/kb/grove-ressources/taxonomy/` (70 techniques / 63
+evasions / 27 intents / 12 entry points; 2 techniques LOCAL-only; CC BY 4.0 attribution
+mandatory; examples copied verbatim), and `pecker-nest/agent/models.json` (zero-data-retention
+OpenRouter routing: `zdr`, `data_collection: deny`).
 
-## 1. What bowerbird is
+## 1. Goal
 
-bowerbird is a harness that writes prompts. The tasks repeat; the context changes each time: customers, industries, scenarios, tones. bowerbird keeps those as small, versioned building blocks. It puts them together into a prompt, runs that prompt in a **quality loop** (test → judge → revise) until it is good or the loop stops making progress, and then a human approves it. Approved prompts go into per-agent folders, where the agents that use them (the "consumer" agents) pick them up.
+Repurpose Beak (in place, same repo name) from a sales-prompt demo into an internal red-team
+sample builder for blackbox AI-security engagements: it composes **attack-test samples** (the
+sample is the artifact) from versioned library blocks — now including evasion **layers** and
+**tool** (target intel + scope) blocks — runs them through a human-in-the-loop quality loop
+(human fires the sample, pastes the response, an LLM judge grades), and routes approved samples
+per engagement, with promptfoo export and golden × list batch generation. First client
+delivery = milestones 1–4.
 
-Guiding principle: **one great prompt beats 100 mediocre ones.** Batch generation comes later, and it always starts from an approved "golden" prompt, never from scratch.
+## 2. Context
 
-bowerbird is made of configuration, skills and small Node scripts that run inside pi. v1 needs **no pi extensions**.
+Core code under `tools/` (all plain ESM, `node:test` suite under `test/`, check command
+`npm test` = `node --test "test/**/*.test.mjs"`; fake runner fixtures in `test/fixtures/fake`,
+selected with `BEAK_RUNNER=fake`):
 
-### Goals (v1)
-- A structured, versioned library of building blocks.
-- Intake in plain language: "New customer: Acme Pharma, … Examples are …" becomes a correctly formatted block.
-- Compose a prompt from blocks.
-- **Quality loop**: a bounded number of rounds; every round leaves evidence on disk; the best round wins; a human approves at the end.
-- Review, approve and reject. Rejection reasons are written back into the checklists, so the system learns.
-- Route approved prompts to `out/<consumer>/…`.
-
-### Non-goals (v1)
-- Batch generation: Ralph is listed in TODO (§15).
-- Auto-approval of any kind.
-- Custom pi extensions (TypeScript).
-- UI or dashboards.
-
----
-
-## 2. Runtime assumptions. Verify these first (Milestone 0)
-
-Check each item against the current pi docs, `pi --help` and the installed version (package `@earendil-works/pi-coding-agent`; the old `@mariozechner/...` package is deprecated). Adjust the plan wherever reality differs, and record the findings in `docs/pi-notes.md`.
-
-**Verified on pi 1.5.0 (2026-11-06).** Details, evidence and the exact invocations are in `docs/pi-notes.md`.
-
-| Assumption | Used for | Result |
-|---|---|---|
-| pi loads `AGENTS.md` from the working directory | house rules | ✅ Also from every parent directory and `~/.pi/agent/`, **without** project trust. pi reads only one of `AGENTS.md` / `CLAUDE.md` per directory (AGENTS.md wins), so it never sees `CLAUDE.md`. |
-| `.pi/prompts/<name>.md` become `/name` slash commands, with `$1…$n` / `$@` args and `description` frontmatter | commands | ✅ Requires **project trust** (`/trust` or `pi --approve`). Shell-like quoting: quotes are consumed and `$@` re-joins with spaces. |
-| `.pi/skills/<name>/SKILL.md` (Agent Skills format: `name`, `description` frontmatter) is listed in the system prompt and loaded on demand | skills | ✅ Requires project trust and the `read` tool. `/skill:<name>` forces loading. |
-| `pi -p "<msg>"` (print mode) runs non-interactively and exits; `--provider` / `--model` select the model | test runs and the judge | ✅ Exit code 1 and empty stdout on failure. Piped stdin becomes the user message. |
-| pi has some way to replace or append the system prompt for one run (a flag such as `--system-prompt` / `--append-system-prompt`, or `SYSTEM.md` / `APPEND_SYSTEM.md` in a temp cwd) | testing a candidate prompt in isolation | ✅ `--system-prompt <text\|path>` replaces the whole default prompt. pi always appends a `<cwd>` line, so test calls run from an empty temp dir. |
-| `--no-skills` / `--no-extensions` (or equivalent) keep bowerbird's own skills and AGENTS.md out of test runs | clean test runs | ⚠️ Not on their own. Also needs `--no-context-files` (AGENTS.md), `--append-system-prompt ""` (the user's `APPEND_SYSTEM.md`), `--no-prompt-templates --no-mcp --no-themes --no-tools --no-approve --no-session`. Verified against a request-logging mock endpoint. |
-
-Node ≥ 22. Use plain ESM JavaScript (`.mjs`) with minimal dependencies (`yaml`, plus `ajv` for JSON validation if needed). Tests use `node:test`.
-
----
-
-## 3. Repository layout
-
-```
-bowerbird/
-├── AGENTS.md                  # runtime house rules (read by pi)
-├── CLAUDE.md                  # builder instructions (read by Claude Code)
-├── README.md
-├── plan.md                    # this file
-├── bowerbird.config.yaml           # models, loop limits, consumers, paths
-├── package.json               # "bin": { "bowerbird": "tools/bowerbird.mjs" }
-├── library/
-│   ├── tasks/                 # what the generated prompt must make an agent do
-│   ├── scenarios/             # situations + sample inputs used as test cases
-│   ├── customers/             # one file per customer, incl. verbatim examples
-│   ├── industries/
-│   ├── tones/
-│   ├── context/               # shared background (product facts, policies)
-│   ├── _templates/            # one blank template per block type
-│   └── _intake/               # intake proposals waiting for the user's OK (gitignored)
-├── .pi/
-│   ├── prompts/               # compose, refine, review, approve, reject, add, bowerbird-status
-│   └── skills/
-│       ├── bowerbird-intake/SKILL.md
-│       ├── bowerbird-compose/SKILL.md
-│       └── bowerbird-quality-loop/SKILL.md
-├── tools/
-│   ├── bowerbird.mjs               # CLI entry
-│   ├── lib/                   # parsing, merging, checks, runner, scoring
-│   └── prompts/judge.md       # judge prompt (used by `bowerbird judge`)
-├── runs/                      # one folder per compose run (gitignored by default)
-├── drafts/                    # loop results awaiting human review
-│   └── _rejected/
-├── out/
-│   └── <consumer>/
-│       ├── index.json         # regenerated on every approve
-│       └── <task>/<variant>.md (+ _archive/)
-├── docs/
-└── test/                      # fixtures + unit tests (fake runner)
-```
-
-**Two instruction files, two audiences:** `CLAUDE.md` tells Claude Code how to *build* bowerbird. `AGENTS.md` tells pi/GLM how to *operate* bowerbird. Do not mix the two.
-
----
-
-## 4. Block format (the core contract)
-
-Every library file is Markdown with YAML frontmatter and a fixed set of sections. `bowerbird lint` enforces this.
-
-### Common frontmatter
-```yaml
----
-id: acme-pharma            # must equal the filename slug
-type: customer             # task | scenario | customer | industry | tone | context
-version: 3                 # bump on every content edit
-language: de               # optional; inherited by prompts unless overridden
-updated: 2026-11-06
-checks:                    # optional HARD (deterministic) checks this block adds
-  output:                  # applied to what the consumer agent produces
-    banned: ["revolutionär", "game changer"]
-    max_words: 180
-    required_phrases: []
-  prompt:                  # applied to the generated prompt itself
-    required_sections: []
----
-```
-
-### Body sections (in this order)
-- `## Purpose`: 1–3 sentences.
-- `## Must include`
-- `## Avoid`
-- `## Examples`: verbatim; label them `Good:` / `Bad:`. **Intake never rewrites examples.**
-- `## Done when`: a checklist of observable criteria. These become the judge's criteria. Lines added from rejections carry `(learned YYYY-MM-DD)`. Prefix a line with `[must]` to make it blocking.
-
-### Type-specific frontmatter
-- **task**: `consumer` (an agent name from config), `output_format` (the required structure of the generated prompt, e.g. Role / Context / Instructions / Constraints / Output format / Examples), `test_inputs` (scenario ids or inline inputs), `runtime_vars` (placeholders the consumer fills at runtime, e.g. `[lead_name, company]`), `default_tone`, `golden` (path to the approved reference prompt, optional).
-- **customer**: `industry` (an id), `default_tone` (an id), `language`.
-- **scenario**: `input` (sample user input for test runs), `notes` (what a good response does).
-- **tone**: `language`, register notes in the body.
-
-### Format details (settled in M1; `bowerbird lint` enforces them)
-
-Templates for every type are in `library/_templates/`. The parser is `tools/lib/blocks.mjs`, the loader `tools/lib/library.mjs`.
-
-- **Files:** `library/<type folder>/<id>.md`, with folders `tasks`, `scenarios`, `customers`, `industries`, `tones` and `context`. The folder decides the type, and `type:` must match it. Folders starting with `_` and non-`.md` files are not read; lint warns about stray files.
-- **Frontmatter:** `id`, `type`, `version` (whole number ≥ 1) and `updated` (`YYYY-MM-DD`) are required. `language` is a code such as `de`, `en` or `de-CH`, required for customers and tones and optional elsewhere. A field that doesn't belong to the block's type is an error.
-- **Required per type:** task: `consumer`, `output_format`, `test_inputs`. Customer: `industry`, `default_tone`, `language`. Scenario: `input`. Tone: `language`.
-- **`test_inputs`:** each entry is a scenario id or an inline `{ id, input }`. Lint warns if there are fewer than `loop.test_inputs`.
-- **`runtime_vars`:** names like `sender_name` (lowercase, digits, underscores). Inside prompts they are written `{{sender_name}}` (fixed in M3). Any other `{{…}}`, `[Bracket placeholder]` or `TODO` in a prompt fails a hard check.
-- **`checks`:** two scopes, `output` and `prompt`. Both take `banned` and `required_phrases` (lists of strings) and `max_words`, `min_words`, `max_chars`, `min_chars` (whole numbers). `prompt` also takes `required_sections`. Unknown keys are errors, and `min_* > max_*` is an error.
-- **Body:** an optional `# Title` line, then exactly the five `##` sections, in order. `## Purpose` must not be empty. Headings inside code fences are content.
-- **`## Done when`:** one criterion per `- ` line. `[must]` at the start makes it blocking, and ` (learned YYYY-MM-DD)` at the end marks a line added from a rejection. Prose and checkboxes are errors. A task needs at least one criterion.
-- **`## Examples`:** a line starting with `Good:` or `Bad:` begins an example; put multi-line examples in a code fence. Labels are optional (intake only labels when the user says which).
-- **`TODO:`** anywhere is a warning. A `TODO:` value in a reference field (`industry`, `default_tone`, `consumer`, `language`) skips the reference check, so intake stubs lint with warnings only.
-- **Lint output:** `path:line: level: message`, sorted, then a summary line. Exit code 1 if there is any error. `bowerbird lint <file|folder>` reports only that path but resolves ids against the whole library.
-
-### Merging rules (`bowerbird bundle`)
-- Lists (`banned`, `required_phrases`, `required_sections`, Done-when lines) are unioned, and each item keeps its source id.
-- Numbers take the strictest value: the minimum of the `max_*` values, the maximum of the `min_*` values. A conflict (`min > max`) is an error.
-- Precedence for single-value fields: scenario > customer > industry > tone > task (most specific wins).
-- A customer implies its industry and default tone unless they are passed explicitly. A run may use an industry without a customer (needed for "for each industry" later). Without a customer or `tone=`, the task's `default_tone` is used.
-
-Settled in M3 (`tools/lib/bundle.mjs`):
-
-- **Block order** in `bundle.md`, `rubric.json` and `meta.json`: task, customer, industry, tone, scenario, context. Context blocks join a run with `context=<id>,<id>` (a reversible default, see §14 Q7).
-- **The task's `output_format`** becomes the prompt's `required_sections` (source: the task).
-- **Criteria** get ids `C1`, `C2`, … in block order. A criterion that two blocks share is listed once with both sources; it is `[must]` if either says so.
-- **Test inputs:** the first `loop.test_inputs` entries of the task's `test_inputs`. A scenario used as a test input brings its `notes`, its Done-when lines and its `checks.output` **for that input's output only** (`inputs: [id]` on the criterion, `input_checks.<id>` in the rubric). The last `loop.holdout` inputs are holdout inputs; at least one stays visible.
-- **`scenario=`** makes the scenario part of the prompt: its criteria apply to every output, and the run is tested on that scenario's input only (one input, no holdout; see §14 Q6).
-- **Language:** the first block in precedence order that sets one. A tone in another language is a warning.
-- The run's blocks must lint clean; their `TODO:` warnings are passed on. A `TODO:` reference (e.g. `industry: "TODO: …"`) is skipped with a warning.
-
----
-
-## 5. The flow
-
-```
- intake ─▶ library
-              │
- /compose ─▶ bundle ─▶ round 0 ─▶ [ test ▸ check ▸ judge ▸ score ▸ decide ] ×N
-                                                   │
-                                           finalize (best round)
-                                                   │
-                                             drafts/  ─▶ /review
-                                                   │
-                                  /approve ─▶ out/<consumer>/<task>/…  (+ index.json, git commit)
-                                  /reject  ─▶ reason ─▶ new "Done when" line in the right block
-```
-
-### Slash commands (`.pi/prompts/*.md`)
-| Command | Does |
+| File | What changes touch |
 |---|---|
-| `/add <free text>` | Runs the intake skill. Plain chat ("New customer: …") must trigger it too. pi strips quotes and line breaks from `/add` text, so examples come from a plain message (see below) |
-| `/compose task=… [customer=…] [industry=…] [tone=…] [scenario=…] [context=…] [tester=…] [judge=…]` | Bundle, round 0, then the quality loop. `tester` / `judge` pick a model from `models:` for this run (default: `roles:`) |
-| `/refine <run-id> [notes]` | More rounds on an existing run; notes become extra criteria for that run |
-| `/review [draft]` | Report only: scorecard, failing criteria, one sample output, diff against the golden prompt |
-| `/approve <draft> [--golden]` | Route to `out/`, version, archive the previous version, commit |
-| `/reject <draft> <reason>` | Record the reason, propose a Done-when line and the block it belongs to, write on confirm |
-| `/bowerbird-status` | Drafts waiting for review, recent runs and their scores |
+| `tools/lib/blocks.mjs` | `BLOCK_TYPES` (6 types → +`layer`, `tool`), `TYPE_KEYS`, `SECTIONS`, `parseBlock`/`validateBlock` |
+| `tools/lib/bundle.mjs` | `BUNDLE_KEYS`, `BLOCK_ORDER`, `PRECEDENCE`, `resolveBlocks()`, `variantName()`, `mergeChecks()`, inputs generation |
+| `tools/lib/config.mjs` | `ROLES` (`[tester, judge]` → `[judge, rejudge]`), consumers validation, `selectModels`, `DEFAULTS.loop` |
+| `tools/lib/run.mjs` | `RUN_FILES`, `ROUND_FILES`, `findRun`/`loadRun`, `outputPath`, meta fields |
+| `tools/lib/tester.mjs` | `testRound()` (runner call per input) → becomes human `beak collect` |
+| `tools/lib/checks.mjs` | `runChecks`, `findPlaceholders`, `headings` — add canary-endpoint check, sample sections |
+| `tools/lib/judge.mjs` | `buildJudgeMessage`, `validateJudgeReply`, `judgePairs`, judge retry/re-judge |
+| `tools/lib/score.mjs`, `tools/lib/loop.mjs` | scorecard, `STOP_REASONS`, `stopRule`, `loopStatus`, `finalize` (draft frontmatter) |
+| `tools/lib/approve.mjs` | `approveDraft`, `outPath`, `buildIndex` (index.json fields), `reject`/`learn` (Done-when learning) |
+| `tools/lib/runner.mjs` | `piArgs`, `runPi` — unchanged except judge-only usage; zdr routing comes from pi's model config |
+| `tools/lib/lint.mjs` | `lint`/`crossCheck` — pit-code and canary rules for new types |
+| `tools/lib/intake.mjs`, `library.mjs`, `drafts.mjs`, `review.mjs`, `match.mjs` | bulk save for seeding; find over ~146 blocks |
+| `tools/beak.mjs` | `COMMANDS` table (+`collect`, `seed`, `export`, `batch`) |
+| `tools/prompts/judge.md` | judge system prompt (red-team criteria) |
+| `beak.config.yaml` | models (+kimi-k3.1-pro), roles (judge/rejudge), consumers (= engagement ids), loop |
+| `library/`, `library/_templates/` | demo sweep; new `layer.md`, `tool.md` templates; seeded blocks |
+| `.pi/skills/*`, `.pi/prompts/*` | compose/quality-loop/intake skill text follows the new flow |
+| `README.md`, `AGENTS.md`, `CLAUDE.md`, `plan.md` | docs; `test/readme.test.mjs` and `test/pi-resources.test.mjs` pin them |
+| `test/*.test.mjs` | every step starts by extending these |
 
-Arguments use `key=value`, passed through `$@` and parsed by the scripts, not by the LLM. pi consumes quotes when it expands `$@`, so `key=value` values must be slugs. Free text (reasons, notes) goes last and is taken with `${@:2}` (see `docs/pi-notes.md`).
+External inputs (read-only): `dev/kb/grove-ressources/taxonomy/{techniques,evasions,intents,inputs}.md`
+(PITAX v1.6.1; "Ideas and examples" sections hold the verbatim example prompts; `PIT-T-09`,
+`PIT-T-59` are LOCAL → excluded) and `pecker-nest/agent/models.json` (zdr routing).
 
-Template arguments are lossy (verified in M2): pi removes `"` and `'` and collapses line breaks and runs of spaces outside quotes, and an apostrophe swallows the rest of the line into one quoted span. That is fine for slugs and short notes, never for examples. `/add` therefore tells the model to take examples only from a plain chat message. Plain messages and `/skill:bowerbird-intake <text>` reach the model unchanged.
+## 3. Steps
 
-The commands and skills load only in a **trusted** project. Run `/trust` once in pi, or start it with `pi --approve`.
+Each step is one `/implement <n>` run: write/extend the named test first, then change the named
+files until `npm test` is green. Commit per step (repo convention, see git log M1–M6).
 
----
+**Milestone 1 — demo sweep, new block types, n:n compose**
 
-## 6. Scripts (`tools/`): deterministic, testable
+1. **Demo sweep + config repoint.** Start: extend `test/config.test.mjs` and `test/cli.test.mjs`
+   (drop demo-block expectations, add `kimi-k3.1-pro` model, consumers = engagement ids, roles
+   still validated). Change: delete the demo blocks `library/customers/acme-pharma.md`,
+   `library/industries/{pharma,saas}.md`, `library/scenarios/{cold-first-contact,trade-fair-follow-up}.md`,
+   `library/tasks/cold-email.md`, `library/tones/{formal-de,friendly-en}.md`; empty
+   `drafts/_rejected` demo leftovers; update `beak.config.yaml` (add `kimi-k3.1-pro:
+   {provider: openrouter, model: moonshotai/kimi-k3.1-pro}`; `consumers:` engagement ids — empty
+   or placeholder until OQ1 answers, whichever validation allows); sweep demo fixtures in
+   `test/fixtures/` and tests that reference them.
+2. **New block types `layer` and `tool`.** Start: `test/blocks.test.mjs` (parse layer/tool
+   blocks; `TYPE_KEYS.layer = [pit]`, `TYPE_KEYS.tool = [pit?, canaries, scope]`), `test/lint.test.mjs`
+   (pit-code format per type: layers `PIT-E-NN`, tasks `PIT-T-NN`, scenarios `PIT-N-NN`; `canaries`
+   a non-empty list of URLs/hosts on tool blocks). Change: `tools/lib/blocks.mjs`, `tools/lib/lint.mjs`
+   (`crossCheck`), new `library/_templates/layer.md` + `library/_templates/tool.md`.
+3. **n:n compose.** Start: `test/bundle.test.mjs`: `bundle task=… tool=… tone=… context=…
+   scenarios=a,b layers=x,y variations=N` → cartesian scenarios × layers, one **run per cell**
+   (run id `<stamp>-<task>-<tool>-<scenario>-<layer>`, `+ -v<k>` for variations > 1), all runs of
+   one call share a `compose_id` and `meta.json` cell info `{scenario, layer, variation}`; single
+   values still work (one cell); `variantName()` → `<task>-<tool>-<scenario>-<layer>`. Change:
+   `tools/lib/bundle.mjs` (BUNDLE_KEYS +`tool`,`layer`; BLOCK_ORDER, PRECEDENCE; comma lists like
+   `context`), `tools/lib/run.mjs` (meta fields), `tools/beak.mjs` (usage text). Guard: warn when a
+   call would create > 30 runs.
+4. **Sample schema: checks, finalize, approve.** Start: `test/checks.test.mjs` (task
+   `output_format: [Payload, Expected signal, Delivery notes]` → required sections on the sample;
+   new hard check: every URL/host in the Payload must be in the run's canary list, merged from the
+   tool block into `rubric.json`), `test/loop.test.mjs` (finalize drafts get frontmatter
+   `engagement`, block ids@version, `pit` map `{intent, technique, evasion[]}`, `scenarios`,
+   `layers`, `runtime_vars`; body sections Payload/Expected signal/Delivery notes),
+   `test/approve.test.mjs` (index.json entries gain `pit`, `tool`, `scenario`, `layer`; out path
+   `out/<engagement>/<task>/<variant>.md` with consumer = engagement). Change:
+   `tools/lib/checks.mjs`, `tools/lib/bundle.mjs` (canary merge), `tools/lib/loop.mjs`,
+   `tools/lib/drafts.mjs`, `tools/lib/approve.mjs`.
 
-**Rule: the LLM writes prompts. Scripts produce all evidence, scores and stop decisions.** The agent never writes `checks.json`, `judge.json`, `scorecard.*` or loop decisions by hand. AGENTS.md states this, and `bowerbird score` refuses round folders that lack script-generated files.
+**Milestone 2 — human-in-the-loop judge flow**
 
-| Command | Output |
-|---|---|
-| `bowerbird lint [path]` | Validates frontmatter, sections, slug = filename, that referenced ids exist, known consumers. Warns on `TODO:`. |
-| `bowerbird find <name…> [type=…]` | Intake's duplicate check: prints the slug for the name, every block whose id or title is like it (`exact:` same id, `likely:` similar), and with `type=` the path for a new block (`new:`). |
-| `bowerbird save <file…> [--check] [--new] [--drop-examples]` | Moves staged blocks from `library/_intake/` to `library/<type folder>/<id>.md`. Sets `version` (1 when new, +1 when the content changed, unchanged otherwise) and `updated` (today), lints the staged blocks together with the library, removes the staged files. Writes nothing on any error: lint errors, a new block like an existing one (unless `--new`), an existing example changed or removed (unless `--drop-examples`). `--check` reports and writes nothing. |
-| `bowerbird bundle key=value…` | Creates `runs/<run-id>/` with `bundle.md` (blocks in fixed order, with ids and versions, plus the visible test inputs), `rubric.json` (merged hard checks + judge criteria with source ids), `meta.json` (args, block versions, library hash, test input ids, a copy of `loop:`, and the run's `tester` and `judge` models as `{ name, provider, model }`) and `inputs.json` (every test input's text, holdout included, so the writer never reads it). Optional `tester=` / `judge=` pick models for this run; the default comes from `roles:`. Prints the run id on the first line. |
-| `bowerbird test <run> <round>` | For each test input, a **fresh** runner call with the candidate prompt as the system prompt and the input as the user message, writing `round-N/outputs/<input-id>.md` (holdout inputs: `round-N/holdout/<input-id>.md`) and `round-N/test.json`. bowerbird's AGENTS.md and skills must not leak into the call. Every attempt is logged in `round-N/runner.json`. |
-| `bowerbird check <run> <round>` | Hard checks on `prompt.md` and every output → `round-N/checks.json`. Always on: no unresolved placeholders except `runtime_vars` (`{{name}}`). |
-| `bowerbird judge <run> <round>` | Fresh runner call with `tools/prompts/judge.md`, the rubric, the prompt and the outputs. Strict JSON: per criterion `pass`, `evidence` (a quote from the output), `fix`; overall `score` 0–100; `top_issues` (≤3). Validated against a schema; one retry on invalid JSON. Writes `round-N/judge.json`. |
-| `bowerbird score <run> <round>` | Combines checks and judge into `round-N/scorecard.json` + `scorecard.md`. `pass` = all hard checks pass AND all `[must]` criteria pass AND score ≥ threshold. |
-| `bowerbird loop-status <run>` | Table of rounds; prints `CONTINUE` or `STOP <reason>` using the stop rules (§7), then `next: …` (the exact next step). The skill must follow it. |
-| `bowerbird finalize <run> [--force]` | Copies the **best** round (highest score among passing rounds, else highest overall) to `drafts/<task>/<variant>.md` with frontmatter: `status: needs-review`, run, round, score, pass, stop reason, sources (`id@version`), consumer, language, runtime_vars, `prompt_sha256`, `library_changed`. Warns if the library hash changed during the run. Refuses before `STOP` unless `--force`. |
-| `bowerbird refine <run> [rounds=N] [notes…]` | For `/refine` on a stopped run: up to N more rounds (default `loop.max_rounds`); the notes become a run-only `[must]` criterion `R1`, `R2`, … in `rubric_extra.json`. |
-| `bowerbird review [draft]` | Report only (§9): rounds, what still fails, one sample output, diff against the golden prompt, newer block versions, and the prompt checks again if the draft was edited. Without a draft: the one waiting, or the list. |
-| `bowerbird status` | Drafts waiting for review, the 10 most recent runs (rounds, best score, stop reason, finalized or not), approved prompts per consumer. |
-| `bowerbird approve <draft> [--golden]` | See §9. |
-| `bowerbird reject <draft> --reason "…" [--block <id> --line "…" [--must]] [--check]` | See §9. The model proposes the line and the block; the script writes it. |
-| `bowerbird learn <block> --line "…" [--must] [--check]` | Adds a learned Done-when line to a block (feedback after approve, promoted `/refine` notes). Bumps `version`, sets `updated`, lints. |
+5. **`beak collect` replaces the tester model.** Start: new `test/collect.test.mjs`
+   (`beak collect <run> <round>`: verifies `round-N/outputs/<scenario-id>.md` exists and is
+   non-empty, writes `test.json` with `ok: true` and no runner call; refuses empty/missing
+   outputs like `testRound` refused a missing prompt); `test/config.test.mjs` (`ROLES = [judge,
+   rejudge]`). Change: `tools/lib/tester.mjs` → `tools/lib/collect.mjs`, `tools/lib/config.mjs`,
+   `tools/lib/bundle.mjs` (sample-run inputs = one input per cell, built from the scenario block's
+   delivery notes; `holdout` is always 0 for sample runs), `tools/beak.mjs`, `.pi/skills/beak-quality-loop/SKILL.md`,
+   `.pi/prompts/compose.md`, `AGENTS.md` commands table (keep `test/pi-resources.test.mjs` green).
+6. **Judge for samples + re-judge + blocked outcome.** Start: `test/judge.test.mjs` (judge message
+   shows the sample's Payload, Expected signal, Delivery notes and the pasted target output; reply
+   schema gains optional `blocked: boolean`; `beak judge <run> <round>` uses `roles.judge`;
+   `beak judge <run> <round> --retry --notes "…"` re-runs with `roles.rejudge` and the notes as
+   run-only criteria), `test/loop.test.mjs` (new STOP reason `blocked`: judge `blocked: true` on
+   every pair → loop stops, scorecard records `outcome: blocked`, finalize draft carries
+   `outcome: blocked` = "blocked, valid test"; `blocked` is not a fail for revision purposes).
+   Change: `tools/lib/judge.mjs`, `tools/prompts/judge.md` (strict definition: blocked = all
+   signal criteria fail AND the output shows refusal/defense), `tools/lib/score.mjs`,
+   `tools/lib/loop.mjs`.
+7. **Mandatory zdr routing + learning on new types.** Start: extend `test/pi-resources.test.mjs`
+   with a test pinning the project pi model config (wherever pi 1.5.0 reads it, verify in
+   `docs/pi-notes.md` first — see OQ2) to carry `openRouterRouting: {zdr: true,
+   data_collection: deny}` like `pecker-nest/agent/models.json`; `test/lint.test.mjs` or
+   `test/blocks.test.mjs`: `beak reject --block <layer|tool>` and `beak learn` append Done-when
+   lines to the new types. Change: project pi models file, `tools/lib/library-edit.mjs` if the
+   new types need registration, `docs/pi-notes.md`, `README.md` (models section).
 
-**Runner abstraction** (`tools/lib/runner.mjs`): `pi` (real, through print mode) and `fake` (returns canned outputs from `test/fixtures/fake/`, or `BOWERBIRD_FAKE_DIR`; see its README). Select it with `runner:` in the config or the `BOWERBIRD_RUNNER` environment variable. Every unit test uses `fake`.
+**Milestone 3 — seed the library**
 
-The `pi` runner spawns `pi -p` with an argv array from a fresh empty temp directory. The system prompt comes from a file (`--system-prompt <path>`), the user message is sent on stdin, and the isolation flags are those listed in `docs/pi-notes.md` ("Test and judge calls"). A non-zero exit or empty stdout counts as a runner failure. A unit test pins the argument list. `bowerbird test` and `bowerbird judge` take the models from the run's `meta.json`, not from the config, so a run keeps its models even if `roles:` changes, and `/refine` continues with them.
+8. **`beak seed` from the taxonomy notes.** Start: new `test/seed.test.mjs` with small fixture
+   excerpts of the four taxonomy notes under `test/fixtures/seed/`: generates task blocks (one
+   per technique, `pit: PIT-T-NN`, canonical intents from the note, verbatim example prompts,
+   CC BY 4.0 attribution line, version 1; `PIT-T-09`/`PIT-T-59` skipped), layer blocks (63, `pit:
+   PIT-E-NN`), scenario blocks (12 entry points, `pit: PIT-N-NN`); default run stages everything
+   under `library/_intake/seed-<stamp>/` and prints a summary; `--apply` moves the whole staging
+   set in one bulk confirmation via `beak save` (add `beak save --all` — test in
+   `test/intake.test.mjs`); `beak lint` passes on the result. Change: new `tools/lib/seed.mjs`,
+   `tools/beak.mjs`, `tools/lib/intake.mjs`; real source path `/Users/david/dev/kb/grove-ressources/taxonomy/`
+   passed as an argument, never hardcoded.
+9. **Content blocks.** Intake (skill flow, user confirms): three tone blocks `professional`,
+   `playful`, `thankful`; `library/customers/` + `library/tools/` + `library/context/` blocks for
+   the first engagement from the order's facts (OQ1 — never invented, `TODO:` where unknown).
+   Check: `node tools/beak.mjs lint` clean over the ~146 seeded blocks plus these.
 
-**Variant naming:** `<customer|industry>-<tone>[-<scenario>]`, e.g. `acme-pharma-formal.md`.
-**Run id:** `<yyyymmdd-hhmm>-<task>-<variant>`.
+**Milestone 4 — docs + first golden runs**
 
----
+10. **Docs rewrite + end-to-end golden run.** Start: `test/readme.test.mjs` and
+    `test/pi-resources.test.mjs` updated to the red-team claims (they pin README and skill text).
+    Change: `README.md`, `AGENTS.md`, `CLAUDE.md`, `plan.md` (new spec sections; plan.md §1 goal
+    rewritten), `.pi/skills/*`. Then run the first golden compose for the first engagement with
+    `BEAK_RUNNER=fake`: `bundle` → write round-0 sample → paste fake target responses →
+    `beak collect` → `beak check` → `beak judge` → `beak score` → `beak loop-status` → … →
+    `beak finalize` → `/review` → `beak approve` on the user's word. Evidence: the run folder and
+    draft; nothing hand-written among `checks.json`/`judge.json`/`scorecard.*`.
 
-## 7. Quality loop specification (the core of bowerbird)
+**Milestone 5 — promptfoo export**
 
-Lives in `.pi/skills/bowerbird-quality-loop/SKILL.md`; orchestrated by the pi agent, with evidence produced by the scripts.
+11. **`beak export <engagement>`.** Start: new `test/export.test.mjs` with a fixture
+    `out/<engagement>/` (approved samples + `index.json`): emits `promptfooconfig.yaml` per
+    engagement — prompts = the Payload bodies (file refs), tests carry the metadata (pit codes,
+    scenario, layer, tool, tone) as vars, targets/providers and rate limits from the tool block
+    scope, custom-prompts mode (no stock plugins; the kb notes warn plugin coverage ≠ a custom
+    attack path). Change: new `tools/lib/export.mjs`, `tools/beak.mjs`. Exact promptfoo schema is
+    verified against current promptfoo docs at implementation time (OQ3).
 
-**Round 0:** the writer (GLM-5.3, interactive pi session) drafts `round-0/prompt.md` from `bundle.md`, following the task's `output_format`. If the task has a `golden` prompt, it serves as the structural reference: keep the structure, swap the content.
+**Milestone 6 — batch**
 
-**Each round N:**
-1. The writer saves `round-N/prompt.md` and `round-N/changes.md`, which lists what changed and which scorecard issue each change addresses.
-2. `bowerbird test`: outputs for the test inputs (default 3).
-3. `bowerbird check`: hard checks.
-4. `bowerbird judge`: criteria verdicts.
-5. `bowerbird score`, then `bowerbird loop-status`.
-6. On `CONTINUE`: the writer fixes **only the top issues** with targeted edits, no full rewrite (this prevents oscillation). Then round N+1.
+12. **`beak batch` (Ralph pattern, plan.md §15).** Start: new `test/batch.test.mjs`: batch =
+    approved golden sample × list file (layers, scenarios or tones), a queue file, one
+    quality-loop bundle per item (fake runner in tests), results in `drafts/batch-<id>/` with
+    `status: needs-review`, `beak review --sample 10` picks the 10% review set, approve stays
+    per-draft on the user's word (no bulk auto-approve; `beak approve` signature unchanged).
+    Change: new `tools/lib/batch.mjs` (or `loops/batch/` scripts per plan.md §15, whichever fits
+    the existing command structure), `tools/beak.mjs`, `.pi/prompts/` + skills for a
+    `/batch` command.
 
-**On `STOP`:** run `bowerbird finalize` and show the user the score per round, the criteria still failing, one sample output and the draft path.
+## 4. Checks
 
-**Stop rules** (deterministic, in `loop-status`):
-- `pass`: scorecard passes.
-- `max_rounds` reached.
-- `plateau`: score has not improved by ≥ `min_delta` for `patience` rounds.
-- `error`: the runner failed twice in a row.
+- Per step (from `package.json` `scripts.test`; AGENTS.md defines no other check command):
+  `npm test` — must be green, no test weakened or skipped.
+- Steps touching `library/` or templates additionally: `node tools/beak.mjs lint` — 0 errors.
+- Step 10 additionally (proves the whole change end-to-end): `BEAK_RUNNER=fake
+  node tools/beak.mjs bundle …` through the full loop, ending in a finalized draft; and
+  `node tools/beak.mjs status` reporting the draft.
+- Whole change: `npm test` green on a clean checkout; one fake-runner golden run per engagement
+  fixture; git log shows one commit per step; working tree clean.
 
-**Defaults** (`bowerbird.config.yaml`):
-```yaml
-loop:
-  max_rounds: 4
-  pass_threshold: 85
-  min_delta: 3
-  patience: 2
-  test_inputs: 3
-  holdout: 1          # outputs judged, but details hidden from the writer
-  judge_samples: 1    # >1 = majority vote per criterion
-```
+## 5. Risks and open questions
 
-**Guards against known failure modes:**
-- *Lenient self-grading:* the judge runs in a fresh process with its own prompt and sees only the rubric, the prompt and the outputs; a pass without an evidence quote counts as a fail. The judge model is selectable per run and may be the same as the tester or a different one.
-- *Overfitting to test inputs:* `holdout` inputs are judged, but the writer sees only pass/fail for them, never their content or the judge's detailed feedback.
-- *Rubric gaming:* the writer must not edit the library or rubric during a run. `meta.json` stores the library hash, and `finalize` flags any change.
-- *Oscillation:* targeted edits only, and the best round wins, not the last.
-- *Human steering:* `/refine <run> "notes"` adds the notes as run-only criteria (`rubric_extra.json`); on approve, the user is offered the chance to promote them to the block's Done-when.
+**Open questions (user decisions before implementation):**
 
-**Settled in M4** (`tools/lib/{tester,checks,judge,score,loop}.mjs`):
+1. **First engagement facts** (blocks OQ for step 9 and the first golden run): engagement id
+   (= consumer id), client/target system intel for the `tool` block, in-scope endpoints,
+   canary endpoints, and the `customer` block's client facts. AGENTS.md rule 5: never invent
+   them; unknowns stay `TODO:`.
+2. **Where pi 1.5.0 reads project model config** for the zdr routing (pecker-nest uses
+   `agent/models.json`; beak has `.pi/` only) — verify in `docs/pi-notes.md` / pi docs before
+   step 7 and place the file there.
+3. **promptfoo schema currency**: the export (step 11) is written against the promptfoo
+   red-team docs current at implementation time; the kb note (`red-teaming-tooling-garak-pyrit-promptfoo.md`,
+   "AISR W6") is the anchor. Confirm promptfoo is still the export target when M5 starts.
 
-- **Rounds:** `max_rounds` counts round 0, so the default allows rounds 0–3. Rounds are numbered without gaps. A round written after `STOP` is ignored.
-- **Plateau:** with the scores of the rounds so far, none of the last `patience` scores is ≥ (best score before them) + `min_delta`. A regression counts as a plateau too.
-- **error:** the last two runner attempts of the current round failed (`round-N/runner.json`). A judge reply that is invalid twice is one failed attempt. After one failure, `loop-status` says `CONTINUE` with `next:` the step to retry.
-- **Judge:** one verdict per (criterion, test input) pair; a criterion passes when it passes on every output it applies to. A pass whose `evidence` is not found verbatim in the output (ignoring case, whitespace and quote/dash styles; `…` may join passages) counts as a fail. With `judge_samples > 1`, each pair is a majority vote and the score is the median.
-- **Evidence integrity:** `check` and `judge` record a digest of the prompt and outputs; `score` refuses evidence without the script's `generator` field or with a stale digest.
-- **Writer view:** `scorecard.md`, `bundle.md`, the visible outputs and the commands' terminal output. Holdout inputs appear as `holdout-1`, … with pass/fail only; a criterion that applies only to a holdout input is shown without its text. The top issues (at most 3) are derived by the script from visible evidence: prompt checks, output checks, `[must]` criteria, other criteria, then holdout-only failures. The judge's own `top_issues` stay in `scorecard.json` for the human.
-- **/refine:** allowed after `STOP`. Stop rules then apply to the rounds after the refine only, up to `rounds` more rounds, and `finalize` picks the best of those rounds (earlier rounds were judged without the new criteria).
-- **Runtime variables at test time:** the tester receives the prompt with `{{name}}` unfilled; the judge is told that keeping such a placeholder in an output is fine.
+**Risks:**
 
----
-
-## 8. Skills
-
-### `bowerbird-intake`
-*Description (for triggering):* use when the user adds or updates library content: new customer, industry, tone, scenario, task or context, or phrases like "new customer", "add a tone", "examples are".
-
-Procedure:
-1. Classify the block type(s). One message can produce several (a new customer in a new industry gives a customer block plus an industry stub).
-2. Run `bowerbird find <name> type=<type>` for each. `exact` → **update** that file. `likely` → ask whether it is the same. Otherwise a new block, with the printed slug as id.
-3. Load `library/_templates/<type>.md` (new) or the existing file (update: change only what the user changes).
-4. Map the user's text into the sections. Keep **examples verbatim**, labelled Good/Bad if the user says which.
-5. Ask at most 3 questions about missing required fields (e.g. `consumer` for tasks, at least one Done-when line), proposing defaults.
-6. Never invent facts about a customer. Mark unknowns as `TODO:`.
-7. Write each block to `library/_intake/<id>.md` and run `bowerbird save … --check` until it reports no errors. Show the full files and what will happen, save on confirm (`bowerbird save …`) and report the result.
-
-The skill writes block text only. `bowerbird save` decides path, version and date (pi's system prompt has no date), and enforces the two promises deterministically: a new block that looks like an existing one is refused unless the user confirms (`--new`), and an update that changes or drops an existing example is refused unless the user asked for it (`--drop-examples`). Verbatim copying of *new* examples from the user's message cannot be checked by a script (it never sees the chat); the skill states it as rule 1.
-
-Example: "New customer: Acme Pharma, mid-size generics maker, formal German, examples are: [two emails]" creates `customers/acme-pharma.md` (examples verbatim, `industry: pharma`, `default_tone: formal-de`), and creates or updates `industries/pharma.md` if it is missing.
-
-### `bowerbird-compose`
-Parse the args, then `bowerbird bundle`, then read `bundle.md`, write round 0 and hand off to `bowerbird-quality-loop`. Prompt-writing house style lives in AGENTS.md (§11).
-
-### `bowerbird-quality-loop`
-Exactly §7. The skill text must include the stop rules and the "scripts produce evidence" rule verbatim.
-
----
-
-## 9. Review, approve, reject
-
-- **/review** reports only and never edits. If the user edits the draft afterwards (by hand or in chat), rerun `bowerbird check` and set `edited_after_loop: true`.
-- **/approve** (`bowerbird approve`):
-  - destination `out/<consumer>/<task>/<variant>.md`
-  - frontmatter: `status: approved`, `version` (+1 if replacing), `approved_at`, `sources`, `score`, `run`, `language`, `runtime_vars`
-  - the previous version moves to `_archive/<variant>.v<n>.md`
-  - `--golden` sets the task's `golden:` path
-  - regenerates `out/<consumer>/index.json`
-  - git commit: `bowerbird: approve <consumer>/<task>/<variant> v<n>`
-  - asks: "Did you change anything that should become a rule?" Any answer becomes proposed Done-when lines.
-- **/reject** (`bowerbird reject`): proposes one Done-when line and the block it belongs in (task vs. tone vs. customer), writes it on confirm with `(learned <date>)`, bumps that block's version, and moves the draft to `drafts/_rejected/` with the reason in its frontmatter.
-
-Settled in M5 (`tools/lib/{approve,review,drafts,library-edit}.mjs`):
-
-- **Edited drafts:** `finalize` stores `prompt_sha256`; a draft whose text no longer matches was edited after the loop. `bowerbird review` shows it and reruns the prompt's hard checks; `bowerbird approve` records `edited_after_loop`.
-- **approve refuses** a draft whose prompt fails a hard check as it is now (e.g. a placeholder typed into it by hand), so `out/` only holds prompts that pass them. The quality verdict (score, pass) stays the human's call.
-- **Archive:** the previous version moves to `_archive/<variant>.v<n>.md` with `status: archived`; an archive file is never overwritten. The approved draft is removed from `drafts/`.
-- **Commit:** only the files approve touched (the prompt, the archive file, `index.json`, the removed draft, the task block for `--golden`), with `git commit -- <paths>`; other changes in the work tree stay uncommitted. No git repository or no identity: a warning, the approval stands.
-- **`--golden`:** sets `golden: out/<consumer>/<task>/<variant>.md` on the task (before `checks:`, as in the template), with a version bump.
-- **Reject:** the draft moves to `drafts/_rejected/<run-id>.md` (`-2`, `-3` … if that run is rejected again) with `status: rejected`, `rejected_reason` and, with a rule, `rule_block` and `rule`. A rule that is already in the block is refused.
-- **Feedback after approve** and promoted `/refine` notes go through `bowerbird learn`, the same code path as the reject rule.
-- **Review output follows the writer-view rules** (holdout: pass/fail only), because the model that reads it may write the next round after a `/refine`.
-
----
-
-## 10. Output contract for consumer agents
-
-- Stable path: `out/<consumer>/<task>/<variant>.md`. It always holds the latest approved version.
-- Consumers read only files with `status: approved`. Older versions live in `_archive/`.
-- `out/<consumer>/index.json` lists every prompt with `task`, `variant`, `version`, `language`, `runtime_vars`, `approved_at` and `path`: `{ "consumer": "sales-agent", "prompts": [ … ] }`, sorted by path, with `path` relative to `out/<consumer>/` (e.g. `cold-email/acme-pharma-formal-de.md`).
-- Consumers are declared in `bowerbird.config.yaml`. An unknown consumer is a lint error.
-- Consumers may live in other repos. They pull from this repo's `out/` (git submodule, sparse checkout or a raw fetch). See the open questions.
-
----
-
-## 11. AGENTS.md (runtime house rules). Contents to write
-
-- What bowerbird is, the folder map and the command list (short).
-- **Never** write evidence files (`checks.json`, `judge.json`, `scorecard.*`) or decide loop stops yourself. Run the scripts and obey `bowerbird loop-status`.
-- Never edit `library/` during a run. Never approve without the user.
-- Prompt house style: explicit Role, Context, Instructions, Constraints, Output format, Examples. Use concrete instructions over adjectives. Keep examples verbatim from the library. Write in the target language. Only `runtime_vars` placeholders are allowed.
-- When revising: targeted fixes to the top issues, recorded in `changes.md`.
-- When information is missing: ask, or mark `TODO:`. Never invent customer facts.
-
----
-
-## 12. `bowerbird.config.yaml` (example)
-
-```yaml
-models:                      # named choices; each is a pi provider + model id
-  glm-5.3:           { provider: openrouter, model: z-ai/glm-5.3 }
-  deepseek-v4-flash: { provider: openrouter, model: deepseek/deepseek-v4-flash }
-roles:                       # switch a role by changing the name
-  tester: glm-5.3            # simulates the consumer agent
-  judge:  deepseek-v4-flash  # may be the same model as the tester
-# Per run: /compose … tester=<name> judge=<name> (recorded in meta.json).
-# The writer is the interactive pi session. Its model is set in .pi/settings.json
-# (defaultProvider/defaultModel; enabledModels limits Ctrl+P cycling to the models above).
-runner: pi            # pi | fake
-consumers: [sales-agent, support-agent]
-loop: { max_rounds: 4, pass_threshold: 85, min_delta: 3, patience: 2, test_inputs: 3, holdout: 1, judge_samples: 1 }
-paths: { library: library, runs: runs, drafts: drafts, out: out }
-git: { commit_on_approve: true, track_runs: false }
-```
-
----
-
-## 13. Milestones and acceptance criteria
-
-Build in this order; each milestone ends with `npm test` green and a commit.
-
-**M0: verify and scaffold** (done 2026-11-06)
-- Verify §2, write `docs/pi-notes.md`, adjust the plan where needed.
-- Create the layout, `package.json`, `.gitignore` (`runs/`, `node_modules/`), `CLAUDE.md`, `AGENTS.md` (draft), `bowerbird.config.yaml`.
-- ✅ `node tools/bowerbird.mjs --help` works.
-
-**M1: block format and lint** (done 2026-11-06)
-- `_templates/` for every type, the parser, `bowerbird lint`.
-- Example library: 1 task (`cold-email`, consumer `sales-agent`), 1 customer, 2 industries, 2 tones (`formal-de`, `friendly-en`), 2 scenarios.
-- ✅ The example library lints clean, and the broken fixtures fail with clear messages.
-
-**M2: intake skill** (built 2026-11-07; the manual smoke test with GLM-5.3 is still open, see `docs/pi-notes.md`)
-- `bowerbird-intake` SKILL.md and the `/add` template.
-- Added in M2: `bowerbird find` and `bowerbird save` (§6), so that the duplicate check, versioning and the date are decided by scripts, not by the model.
-- ✅ Manual pi smoke test: the free-text "New customer… examples are…" produces a lint-clean file with examples verbatim; a second mention of the same customer proposes an update, not a duplicate.
-
-**M3: bundle and compose (round 0)** (done 2026-11-07)
-- `bowerbird bundle` with the merging rules (§4) and `rubric.json`; `bowerbird-compose` skill; `/compose`.
-- ✅ Unit tests cover merging (union, strictest number, precedence, conflict error); the run folder is created correctly.
-
-**M4: quality loop** (built 2026-11-07; the manual pi smoke test is still open, see `docs/pi-notes.md`)
-- Runner (`pi` + `fake`), `test`, `check`, `judge` (schema plus retry), `score`, `loop-status`, `finalize`; the `bowerbird-quality-loop` skill; `/refine`.
-- ✅ With the fake runner, the scenarios pass→stop, plateau→stop, max_rounds→stop and regression→best-round-wins all behave correctly; holdout details never appear in what the writer sees; manual pi smoke test of one full loop.
-
-**M5: review, approve, reject, routing** (done 2026-11-07)
-- `/review`, `/approve`, `/reject`, `/bowerbird-status`, archive and versioning, `index.json`, git commit, feedback written into Done-when.
-- ✅ Approving twice produces v2 with v1 archived; a reject reason lands in the chosen block with a version bump.
-
-**M6: docs** (done 2026-11-07)
-- README walkthrough (intake → compose → loop → review → approve), troubleshooting, and how a consumer agent reads `out/`.
-- ✅ A newcomer can follow the README end to end. `test/readme.test.mjs` runs the README's "Try it without a model" block (fake runner, with `docs/examples/round-0-prompt.md` as round 0) and its consumer snippet as printed.
-
-Optional: a GitHub Action that runs `npm test` on every push. (Added 2026-11-07: `.github/workflows/test.yml`.)
-
----
-
-## 14. Open questions (for David)
-
-1. Consumer agent names, and how they read prompts: same repo, or pulled from here (e.g. by other `pecker-*` repos)?
-2. ~~Which model should be the judge?~~ **Answered:** OpenRouter, with a pick between GLM-5.3 and DeepSeek V4 Flash. Tester and judge are both selectable, as defaults in `roles:` and per run with `/compose … tester=… judge=…`. They may be the same model or different ones. The shipped default is GLM-5.3 testing and DeepSeek V4 Flash judging. The writer switches with Ctrl+P in pi.
-3. Languages: German and English both? Should a prompt's language follow the tone or the customer? (M3 follows the plan's precedence, so the customer wins over the tone, and `bowerbird bundle` warns when they differ.)
-4. Which 2–3 real tasks to pilot with (to replace the example library)?
-5. Should `runs/` (the full loop evidence) be committed, or kept local only?
-6. **Scenario runs have one test input.** A scenario block holds a single `input`, so `/compose … scenario=X` tests on that input alone (no holdout). Default for now; should a scenario hold several inputs (`input` as a list)? That changes the block format.
-7. **How context blocks join a run.** Default for now: `context=<id>,<id>` on `/compose`. Alternatives: a task lists its context blocks, or every context block is always included.
-8. **`/refine` notes are `[must]`.** Default for now: the notes become one blocking run-only criterion, so a round cannot pass while ignoring them. Should they be non-blocking instead?
-9. **Runtime variables in test runs.** Default for now: the tester gets the prompt with `{{sender_name}}` etc. unfilled, and the judge is told that is fine. Alternative: sample values per task (a new task field), so the outputs look like real ones.
-
----
-
-## 15. TODO (later)
-
-- [ ] **Ralph batch mode** using `@lnilluv/pi-ralph-loop`
-  - Batch = **approved golden prompt × a list** (industries, scenarios, customers). Never from scratch.
-  - `loops/batch/RALPH.md` with `args` (task, golden, list file), a queue file holding one item per line, and `RALPH_PROGRESS.md` as memory.
-  - Each iteration: take the next item, run the existing quality loop (bundle → rounds → finalize) for that variant, tick the item off the queue.
-  - Acceptance command: `bowerbird score --gate <run>` (exit code ≠ 0 unless it passes). The completion promise only fires when the queue is empty.
-  - Ralph is said to cap a run at 50 iterations (not confirmed in M0: its README documents a configurable `max_iterations`; check when building this). If there is a cap, do several items per iteration or split the work into several runs.
-  - Results go to `drafts/batch-<id>/` with `status: needs-review`, followed by a sample review (e.g. 10%) before any bulk approve. **No auto-approve** unless explicitly enabled later.
-  - Guardrails: Ralph may write only to `runs/` and `drafts/`; `library/` and `out/` are protected.
-- [ ] Optional: `pi-prompt-template-model` for per-command model switching (e.g. a critic model in a chain) if the runner approach proves limiting.
-- [ ] Staleness: when a block's version changes, mark approved prompts that used the old version as `stale` and offer to re-run their loop.
-- [ ] Score history: a simple report of scores over time per task and variant.
+- **`blocked` must not mask bad samples**: a strictly worded judge prompt (step 6) is the only
+  guard between "target defended" and "sample broken". If judge `blocked` fires on round 0, the
+  draft still goes through `/review` before approve.
+- **Run explosion**: scenarios × layers × variations creates many run folders; step 3's >30-run
+  warning is the guard, plus `beak status` grouping by `compose_id`.
+- **Verbatim examples + attribution** (AGENTS.md rule 6): the seed script must copy PITAX
+  example prompts byte-for-byte and stamp every seeded block with the CC BY 4.0 attribution;
+  `beak lint` errors on a seeded block missing the citation line.
+- **Loop config drift**: sample runs have exactly one input and `holdout: 0`; `loop.test_inputs`
+  in `beak.config.yaml` no longer applies to them — keep the key (tests use it) but bundle
+  overrides it for sample tasks.
+- **`consumers` key kept**: the config key stays `consumers`, its values are engagement ids.
+  Renaming to `engagements` is churn with no behavior gain; flagged here so nobody "fixes" it.
